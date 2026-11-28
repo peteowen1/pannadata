@@ -12,7 +12,7 @@ seasons are skipped. The run stops itself at --stop-at (local time) so it never
 overlaps the daily scrape on the same Opta token.
 
 Usage:
-    python backfill_fixture_context.py --bus <opta_fixtures.parquet> --out <dir> [--stop-at 01:00] [--limit N]
+    python backfill_fixture_context.py --bus <opta_fixtures.parquet> --out <dir> [--stop-at 00:00] [--limit N]
 """
 import argparse
 import contextlib
@@ -39,7 +39,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bus", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--stop-at", default="01:00", help="local HH:MM to stop at")
+    ap.add_argument("--stop-at", default="00:00", help="local HH:MM to stop at")
     ap.add_argument("--limit", type=int, default=0, help="stop after N seasons (smoke test)")
     args = ap.parse_args()
 
