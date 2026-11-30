@@ -13,6 +13,41 @@ if (nzchar(only)) comp_to_code <- comp_to_code[comp_to_code %in% strsplit(only, 
 # Use arrow dataset for lazy evaluation — avoids loading 247MB into R memory at once
 ds <- open_dataset("source/opta_player_stats.parquet", format = "parquet")
 
+# Per-player per-match xG / npxG / xA (pannadata#134) for the blog's Scoring and
+# Passing toggles. From panna's own per-match table (opta_xmetrics_bymatch, built
+# by panna's EPV job with OUR shot model, never Opta's xG), joined on
+# (match_id, player_id), read lazily one shard's matches at a time. A match the
+# table does not cover (e.g. seasons before 2013-14) gets NA, not 0. Required:
+# without it the shards would ship without the columns, so stop and let R2 keep
+# the last published shards.
+xm_path <- "source/opta_xmetrics_bymatch.parquet"
+if (!file.exists(xm_path)) stop("missing ", xm_path, " -- match-stats needs it for xg/npxg/xa (pannadata#134)")
+xm_ds <- open_dataset(xm_path, format = "parquet")
+XM_COLS <- c("xg", "npxg", "xa")
+if (!all(c("match_id", "player_id", XM_COLS) %in% names(xm_ds))) {
+  stop("opta_xmetrics_bymatch lacks one of: match_id, player_id, ", paste(XM_COLS, collapse = ", "))
+}
+
+add_xmetrics <- function(match_stats, code) {
+  ids <- unique(match_stats$match_id)
+  xm <- xm_ds |>
+    filter(match_id %in% ids) |>
+    select(match_id, player_id, all_of(XM_COLS)) |>
+    collect() |>
+    mutate(across(all_of(XM_COLS), \(v) round(v, 3)))
+  n_dup <- sum(duplicated(xm[, c("match_id", "player_id")]))
+  if (n_dup > 0) stop("match-stats-", code, ": opta_xmetrics_bymatch has ", n_dup, " duplicate (match_id, player_id) rows")
+  n0 <- nrow(match_stats)
+  out <- left_join(match_stats, xm, by = c("match_id", "player_id"))
+  if (nrow(out) != n0) stop("match-stats-", code, ": xmetrics join changed the row count ", n0, " -> ", nrow(out))
+  cov <- mean(!is.na(out$xg))
+  cat(sprintf("  %s xg/npxg/xa: %d of %d rows (%.1f%%) have xg; %d of %d matches\n",
+              code, sum(!is.na(out$xg)), n0, 100 * cov,
+              length(unique(out$match_id[!is.na(out$xg)])), length(ids)))
+  if (cov == 0) cat("::warning::match-stats-", code, ": xg is NA on every row (no xmetrics for its matches)\n", sep = "")
+  out
+}
+
 build_shard <- function(comp, code, drop_thin = FALSE) {
   league_stats <- ds |>
     filter(competition == comp) |>
@@ -73,6 +108,7 @@ build_shard <- function(comp, code, drop_thin = FALSE) {
     # lets a reader that asks for one season skip the rest. Within a season the
     # order is unchanged.
     arrange(season, match_id, team_name, desc(minsPlayed))
+  match_stats <- add_xmetrics(match_stats, code)
 
   write_parquet(match_stats, paste0("blog/match-stats-", code, ".parquet"), chunk_size = 20000)
   cat(code, ":", nrow(match_stats), "rows,", length(unique(match_stats$season)), "seasons\n")
