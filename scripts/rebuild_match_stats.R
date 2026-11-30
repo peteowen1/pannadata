@@ -27,6 +27,11 @@ XM_COLS <- c("xg", "npxg", "xa")
 if (!all(c("match_id", "player_id", XM_COLS) %in% names(xm_ds))) {
   stop("opta_xmetrics_bymatch lacks one of: match_id, player_id, ", paste(XM_COLS, collapse = ", "))
 }
+# Check the keys once, BEFORE any shard is written: a stop half-way through would
+# leave some shards with the columns and some without, and the upload ships
+# whatever is on disk. Per-shard checks below stay as a second line.
+xm_dups <- xm_ds |> count(match_id, player_id) |> filter(n > 1) |> collect()
+if (nrow(xm_dups) > 0) stop("opta_xmetrics_bymatch has ", nrow(xm_dups), " duplicated (match_id, player_id) keys; no shard written")
 
 add_xmetrics <- function(match_stats, code) {
   ids <- unique(match_stats$match_id)

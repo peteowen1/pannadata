@@ -616,12 +616,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Download on-demand to reduce peak memory (247MB file). The per-match
-          # xmetrics (~320MB) give each shard xg/npxg/xa (pannadata#134); the R
-          # script stops without it, so the last published shards stay on R2.
+          # xmetrics (~320MB) give each shard xg/npxg/xa (pannadata#134). The R
+          # script checks the file and its keys before writing any shard, so a bad
+          # file means no new shards and the last published ones stay on R2.
+          # The source files are removed whether R succeeds or not (disk for chains).
           if gh release download opta-latest -p "opta_player_stats.parquet" -D source/ --clobber \
              && gh release download opta-latest -p "opta_xmetrics_bymatch.parquet" -D source/ --clobber; then
-            Rscript scripts/rebuild_match_stats.R
-            rm -f source/opta_player_stats.parquet source/opta_xmetrics_bymatch.parquet  # free disk for chains
+            rc=0; Rscript scripts/rebuild_match_stats.R || rc=$?
+            rm -f source/opta_player_stats.parquet source/opta_xmetrics_bymatch.parquet
+            [ "$rc" -eq 0 ] || exit "$rc"
           else
             echo "::warning::Skipping match-stats — source file not available"
           fi
