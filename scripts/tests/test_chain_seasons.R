@@ -66,4 +66,8 @@ stopifnot(is.null(r$failure), "xg" %in% names(r$chains), r$n_shots == 0L)
 stopifnot(inherits(try(shot_xg_lookup(rbind(sh, sh[1, ])), silent = TRUE), "try-error"))  # duplicate key
 stopifnot(all(is.na(shot_xg_lookup(sh[, c("match_id", "event_id", "xg")])$xgot)))         # no xgot column
 
+# --- chain_equity_file -------------------------------------------------------
+stopifnot(identical(chain_equity_file("2024-2025"), file.path("source", "action_equity_2024-2025.parquet")))
+stopifnot(identical(chain_equity_file("2025-2026", "src"), file.path("src", "action_equity_2025-2026.parquet")))
+
 cat("PASS: test_chain_seasons.R\n")

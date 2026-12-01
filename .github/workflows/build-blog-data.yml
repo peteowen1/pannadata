@@ -227,6 +227,19 @@ jobs:
           else
             echo "::warning::action_equity.parquet not available — chains will lack equity"
           fi
+          # Per-season EPV credit for the past-season chains files (Play
+          # Finder). The newest 3 action_equity_<YYYY-YYYY> files, to match
+          # CHAINS_SEASON_FILES in build_chains_ci.R. Optional: a missing file
+          # leaves that season's epv_credit NA, as before.
+          EQ_SEASON_FILES=$(gh release view blog-latest --json assets --jq '.assets[].name' \
+            | grep -E '^action_equity_[0-9]{4}-[0-9]{4}\.parquet$' | sort | tail -n 3 || true)
+          for f in $EQ_SEASON_FILES; do
+            if gh release download blog-latest -p "$f" -D source/; then
+              echo "Downloaded $f"
+            else
+              echo "::warning::$f download failed — that season's chains will lack epv_credit"
+            fi
+          done
 
           # World Cup blog data (panna step 12 → blog-latest). Optional —
           # passed straight through to R2 football/ for the blog's WC section.
