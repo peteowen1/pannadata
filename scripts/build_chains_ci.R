@@ -29,21 +29,35 @@ normalize_keys <- function(df) {
   df
 }
 
-# Load equity lookup (optional — from panna predictions pipeline)
-equity_file <- file.path(src_dir, "action_equity.parquet")
-has_equity <- file.exists(equity_file)
-if (has_equity) {
-  equity_lookup <- normalize_keys(read_parquet(equity_file))
+# Read one action_equity parquet into list(lookup, match_ids). `keep_match_ids`
+# (optional) keeps only those matches, so a per-season file is cut to one comp
+# before it is read into memory.
+load_equity_lookup <- function(path, keep_match_ids = NULL) {
+  ds <- open_dataset(path)
+  if (!is.null(keep_match_ids)) {
+    # match_id is character in every action_equity file panna writes.
+    ds <- ds |> filter(match_id %in% !!as.character(keep_match_ids))
+  }
+  lookup <- normalize_keys(collect(ds))
   # Transition: action_equity.parquet carries `epv_credit` (panna 10c, from
   # 2026-06-03) or the legacy `equity` name. Normalise to epv_credit so the
   # join and the chains output column are name-stable regardless of which
   # snapshot we downloaded. (The blog reads `epv_credit ?? equity`.)
-  if (!"epv_credit" %in% names(equity_lookup) && "equity" %in% names(equity_lookup)) {
-    equity_lookup <- equity_lookup |> rename(epv_credit = equity)
+  if (!"epv_credit" %in% names(lookup) && "equity" %in% names(lookup)) {
+    lookup <- lookup |> rename(epv_credit = equity)
   }
-  equity_match_ids <- unique(equity_lookup$match_id)
-  cat("Equity loaded:", nrow(equity_lookup), "actions across",
-      length(equity_match_ids), "matches\n")
+  list(lookup = lookup |> select(match_id, event_id, epv_credit),
+       match_ids = unique(lookup$match_id))
+}
+
+# Load equity lookup (optional — from panna predictions pipeline)
+equity_file <- file.path(src_dir, "action_equity.parquet")
+has_equity <- file.exists(equity_file)
+main_equity <- NULL
+if (has_equity) {
+  main_equity <- load_equity_lookup(equity_file)
+  cat("Equity loaded:", nrow(main_equity$lookup), "actions across",
+      length(main_equity$match_ids), "matches\n")
 } else {
   cat("No equity file — chains will not include EPV credit\n")
 }
@@ -214,17 +228,26 @@ SEASON_SHARD_COMPS <- c("World_Cup")
 # download for the blog. Set to 1L to switch the extra work off in effect (the
 # newest season's file then just repeats the main file) or 0L to drop it.
 # Not applied to KEEP_ALL_SEASONS_COMPS (World_Cup has its own per-tournament
-# shards above). epv_credit is NA in past-season files: action_equity.parquet
-# is the current-season alias, so older matches are uncovered.
+# shards above). A past season's epv_credit comes from its own
+# action_equity_<season>.parquet (panna 10c, on blog-latest) when the workflow
+# downloaded it (chain_equity_file()); without that file it falls back to the
+# current-season alias, which covers no past match, so epv_credit is NA.
+# The workflow downloads the newest CHAINS_SEASON_FILES season files: keep the
+# two in step.
 CHAINS_SEASON_FILES <- 3L
 
 # Number the chains of one events table and join the optional EPV credit and
 # WPA columns. `ev` must already be filtered to the seasons wanted in this
-# file. Returns list(chains = <data frame or NULL>, failure = <message or NULL>);
+# file. `equity` is a load_equity_lookup() result (NULL = no epv_credit
+# column). Returns list(chains = <data frame or NULL>, failure = <message or NULL>);
 # a join that inflates rows or falls under MIN_JOIN_MATCH_FRAC comes back as a
 # failure, never as a written file. `warn_no_overlap = FALSE` for past-season
-# files, where no overlap with the current-season lookups is expected.
-build_chain_table <- function(ev, comp, warn_no_overlap = TRUE) {
+# files, where no overlap with the current-season lookups is expected;
+# `warn_no_equity_overlap = TRUE` still warns when a past season's own equity
+# file matches none of its chains.
+build_chain_table <- function(ev, comp, warn_no_overlap = TRUE,
+                              equity = main_equity,
+                              warn_no_equity_overlap = warn_no_overlap) {
   ev <- ev |>
     filter(!type_id %in% non_play_types) |>
     arrange(match_id, period_id, minute, second, event_id)
@@ -287,11 +310,10 @@ build_chain_table <- function(ev, comp, warn_no_overlap = TRUE) {
   # (per-action player credit — sum it, never diff it). Renamed from `equity`
   # 2026-06-03 to end the collision with the worker's `equity` = EPV state; the
   # blog reads `epv_credit ?? equity` so the rename is transparent.
-  if (has_equity) {
+  if (!is.null(equity)) {
     n_before <- nrow(chains)
     chains <- chains |>
-      left_join(equity_lookup |> select(match_id, event_id, epv_credit),
-                by = c("match_id", "event_id"))
+      left_join(equity$lookup, by = c("match_id", "event_id"))
     # (match_id, event_id) is unique within a match, so the left join must not
     # add rows. If it ever does, action_equity has duplicate keys and the join
     # is scattering credit across rows (and corrupting display_order) — skip
@@ -303,7 +325,7 @@ build_chain_table <- function(ev, comp, warn_no_overlap = TRUE) {
         comp, n_before, nrow(chains))))
     }
     # Coverage floor, scoped to matches present in action_equity (the
-    # `match_id %in% equity_match_ids` filter). Uncovered matches legitimately
+    # `match_id %in% equity$match_ids` filter). Uncovered matches legitimately
     # have no credit — e.g. older seasons the current-season equity alias omits
     # (low-volume comps keep all seasons; see the 200k season filter in the
     # loop) — so measure the SPADL match rate only over covered matches.
@@ -311,7 +333,7 @@ build_chain_table <- function(ev, comp, warn_no_overlap = TRUE) {
     # between action_equity and events_<comp>.parquet.
     n_eq <- sum(!is.na(chains$epv_credit))
     chk <- chain_coverage_check(chains$epv_credit, chains$match_id,
-                                equity_match_ids, MIN_JOIN_MATCH_FRAC)
+                                equity$match_ids, MIN_JOIN_MATCH_FRAC)
     if (chk$n_covered > 0L) {
       cat("  epv_credit: ", n_eq, "/", nrow(chains), " actions (",
           sprintf("%.1f%%", 100 * chk$frac), " of ", chk$n_covered,
@@ -323,7 +345,7 @@ build_chain_table <- function(ev, comp, warn_no_overlap = TRUE) {
           "%s: epv_credit matched only %.1f%% of actions in covered matches (floor %.0f%%) — action_equity.parquet is likely stale or misaligned with events_%s.parquet",
           comp, 100 * chk$frac, 100 * MIN_JOIN_MATCH_FRAC, comp)))
       }
-    } else if (warn_no_overlap) {
+    } else if (warn_no_equity_overlap) {
       # No overlap at all. Legitimate for a comp out of the alias's season/comp
       # set, but also the signature of a match_id scheme drift — warn loudly
       # (not just cat) since we are shipping an all-NA epv_credit column.
@@ -465,8 +487,16 @@ for (comp in blog_comps) {
       if (identical(main_seasons, s)) {
         s_chains <- chains
       } else {
-        s_res <- build_chain_table(season_events |> filter(season == s), comp,
-                                   warn_no_overlap = FALSE)
+        s_ev <- season_events |> filter(season == s)
+        # The season's own EPV credit, cut to this comp's matches; without
+        # its file, the alias (covers no past match, so epv_credit is NA).
+        s_eq_file <- chain_equity_file(s, src_dir)
+        s_has_eq_file <- file.exists(s_eq_file)
+        s_equity <- if (s_has_eq_file) load_equity_lookup(s_eq_file, unique(s_ev$match_id)) else main_equity
+        s_res <- build_chain_table(s_ev, comp, warn_no_overlap = FALSE,
+                                   equity = s_equity,
+                                   warn_no_equity_overlap = s_has_eq_file)
+        rm(s_ev, s_equity)
         if (!is.null(s_res$failure)) {
           join_failures <- c(join_failures, sprintf("%s (season %s)", s_res$failure, s))
           next

@@ -58,6 +58,13 @@ chain_season_file <- function(league_code, season, out_dir = "blog") {
   file.path(out_dir, paste0("chains-", league_code, "-", chain_season_label(season), ".parquet"))
 }
 
+# The action_equity file that holds one past season's EPV credit. panna 10c
+# names it by the same "YYYY-YYYY" label the chains season files use (only
+# "YYYY-YYYY" seasons get a season file, see chain_season_label()).
+chain_equity_file <- function(season, src_dir = "source") {
+  file.path(src_dir, paste0("action_equity_", season, ".parquet"))
+}
+
 # The newest `n` seasons that have a filename-safe label, newest first.
 chain_newest_seasons <- function(seasons, n) {
   s <- sort(unique(as.character(seasons)), decreasing = TRUE)
