@@ -34,7 +34,7 @@ jobs:
 
       - name: Install deps + wrangler
         run: |
-          npm install -g wrangler
+          npm install -g wrangler@4
           npm install hyparquet csv-parse i18n-iso-countries sharp
           npm install --legacy-peer-deps smartcrop-sharp   # pins an older sharp peer
           # Face detection (crop centring): tfjs WASM backend — no native binary,
