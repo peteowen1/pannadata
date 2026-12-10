@@ -111,13 +111,19 @@ chain_season_key <- function(parts) {
 # unreadable is "no keys", which rebuilds everything.
 chain_keys_read <- function(path) {
   if (!file.exists(path)) return(character(0))
-  out <- tryCatch(jsonlite::fromJSON(path, simplifyVector = FALSE), error = function(e) NULL)
+  out <- tryCatch(jsonlite::fromJSON(path, simplifyVector = FALSE), error = function(e) {
+    message("chain_keys_read: keys file unreadable (", conditionMessage(e), "), treated as no keys")
+    NULL
+  })
   if (!is.list(out) || is.null(names(out))) return(character(0))
   good <- vapply(out, function(v) is.character(v) && length(v) == 1L && !is.na(v) && nzchar(v), logical(1))
+  if (!any(good)) return(character(0))
   unlist(out[good])
 }
 
 chain_keys_write <- function(keys, path) {
+  # An empty set is written as an object, not toJSON's "[]".
+  if (length(keys) == 0L) { writeLines("{}", path); return(invisible(path)) }
   keys <- keys[order(names(keys))]
   writeLines(jsonlite::toJSON(as.list(keys), auto_unbox = TRUE, pretty = TRUE), path)
   invisible(path)

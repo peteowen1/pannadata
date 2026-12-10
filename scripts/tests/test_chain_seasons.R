@@ -98,6 +98,10 @@ writeLines("not json {", kf); stopifnot(identical(chain_keys_read(kf), character
 writeLines("[1, 2]", kf);     stopifnot(identical(chain_keys_read(kf), character(0)))
 writeLines('{"a.parquet": "k", "b.parquet": 3, "c.parquet": ""}', kf)
 stopifnot(identical(chain_keys_read(kf), c("a.parquet" = "k")))
+writeLines('{"b.parquet": 3}', kf); stopifnot(identical(chain_keys_read(kf), character(0)))
+# An empty key set is written as "{}" and reads back as no keys.
+chain_keys_write(character(0), kf)
+stopifnot(identical(readLines(kf), "{}"), identical(chain_keys_read(kf), character(0)))
 
 # Skip needs BOTH an equal stored key and the uploaded copy still present.
 yes <- function(f) TRUE; no <- function(f) FALSE
