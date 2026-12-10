@@ -72,6 +72,66 @@ chain_newest_seasons <- function(seasons, n) {
   head(s, n)
 }
 
+# --- skipping unchanged past-season files -------------------------------------
+# A finished season's chains file rarely changes, yet building one costs about
+# 50 s per comp-season (26 of them: ~18 of the chains step's 27 min, run
+# 48439333703). Each past-season file gets a KEY: a hash of everything its rows
+# are computed from. When the key equals the one stored beside the last
+# uploaded copy, the file is neither rebuilt nor re-uploaded; the R2 copy and
+# its manifest entry stay as they are.
+#
+# The key must cover every input, or a skip would freeze old values on R2:
+# the season's events (Opta revises matches), its EPV credit rows (the
+# action_equity_<season> files are rebuilt on model changes), its WPA rows, its
+# shot xG rows, the team names joined on, and the code that builds the file.
+# Row order counts, so a re-sorted input rebuilds: a miss costs time, never
+# correctness.
+CHAINS_KEYS_FILE <- "chains-season-keys.json"
+
+chain_hash <- function(x) rlang::hash(x)
+
+# md5 of the scripts that decide a chains file's content, as one string.
+chain_code_hash <- function(paths) {
+  missing <- paths[!file.exists(paths)]
+  if (length(missing)) stop("chain_code_hash: missing script(s): ", paste(missing, collapse = ", "))
+  chain_hash(unname(tools::md5sum(paths)))
+}
+
+# One key from named part hashes. Every part must be a single non-NA string:
+# an NA or empty part would make two different inputs look alike.
+chain_season_key <- function(parts) {
+  ok <- vapply(parts, function(v) is.character(v) && length(v) == 1L && !is.na(v) && nzchar(v), logical(1))
+  if (is.null(names(parts)) || any(!nzchar(names(parts))) || !all(ok)) {
+    stop("chain_season_key: every part needs a name and one non-empty string")
+  }
+  chain_hash(parts[order(names(parts))])
+}
+
+# Stored keys as a named character vector (file name -> key). Anything
+# unreadable is "no keys", which rebuilds everything.
+chain_keys_read <- function(path) {
+  if (!file.exists(path)) return(character(0))
+  out <- tryCatch(jsonlite::fromJSON(path, simplifyVector = FALSE), error = function(e) NULL)
+  if (!is.list(out) || is.null(names(out))) return(character(0))
+  good <- vapply(out, function(v) is.character(v) && length(v) == 1L && !is.na(v) && nzchar(v), logical(1))
+  unlist(out[good])
+}
+
+chain_keys_write <- function(keys, path) {
+  keys <- keys[order(names(keys))]
+  writeLines(jsonlite::toJSON(as.list(keys), auto_unbox = TRUE, pretty = TRUE), path)
+  invisible(path)
+}
+
+# Skip only when the stored key is this key AND the uploaded copy is still
+# there. `remote_exists` is a function(file_name) -> TRUE/FALSE, called only
+# when the keys match.
+chain_season_can_skip <- function(file_name, key, prev_keys, remote_exists) {
+  prev <- prev_keys[file_name]
+  if (length(prev) != 1L || is.na(prev) || !identical(unname(prev), key)) return(FALSE)
+  isTRUE(tryCatch(remote_exists(file_name), error = function(e) FALSE))
+}
+
 # Coverage check for one equity/WPA column over the rows whose match is in
 # `covered_ids`. Returns list(ok, frac, n_covered); ok is TRUE when nothing is
 # covered (nothing to judge) or when frac >= floor.

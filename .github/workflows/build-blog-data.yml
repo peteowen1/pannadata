@@ -10,6 +10,10 @@ on:
         description: "Dry run: build and gate, but upload nothing to R2"
         type: boolean
         default: false
+      rebuild_past_chains:
+        description: "Rebuild every past-season chains file, even if its inputs are unchanged"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [predictions-complete]
 
@@ -768,6 +772,9 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          # "1" rebuilds every past-season chains file even when its inputs
+          # are unchanged (manual runs only; see chain_seasons.R).
+          CHAINS_FORCE_SEASON_REBUILD: ${{ (inputs.rebuild_past_chains == true || inputs.rebuild_past_chains == 'true') && '1' || '0' }}
         run: |
           if [ -f source/opta_lineups.parquet ]; then
             Rscript scripts/build_chains_ci.R
@@ -985,6 +992,13 @@ jobs:
           # that this index no longer names stay on R2, unread.
           if [ "$upload_errors" -eq 0 ] && [ -f blog/game-logs-all-by-player-index.json ]; then
             vb_sh_r2_upload_all "inthegame-data/football" blog/game-logs-all-by-player-index.json || upload_errors=1
+          fi
+          # Keys of the past-season chains files (build_chains_ci.R skips a
+          # season file whose key is unchanged). Uploaded only after every
+          # parquet above succeeded: a key on R2 must never describe a file
+          # that did not get there, or the next run would skip a stale file.
+          if [ "$upload_errors" -eq 0 ] && [ -f blog/chains-season-keys.json ]; then
+            vb_sh_r2_upload_all "inthegame-data/football" blog/chains-season-keys.json || upload_errors=1
           fi
           if [ "$upload_errors" -gt 0 ]; then
             echo "::error::R2 upload failed (fail-fast) — bus_manifest.json NOT updated; previous manifest remains the commit record"

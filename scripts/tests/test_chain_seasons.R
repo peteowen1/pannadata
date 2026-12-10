@@ -70,4 +70,53 @@ stopifnot(all(is.na(shot_xg_lookup(sh[, c("match_id", "event_id", "xg")])$xgot))
 stopifnot(identical(chain_equity_file("2024-2025"), file.path("source", "action_equity_2024-2025.parquet")))
 stopifnot(identical(chain_equity_file("2025-2026", "src"), file.path("src", "action_equity_2025-2026.parquet")))
 
+
+# --- skipping unchanged past-season files -------------------------------------
+k1 <- chain_season_key(list(code = "a", events = "b", equity = "c"))
+stopifnot(is.character(k1), length(k1) == 1L, nzchar(k1))
+# Order of the parts does not matter; any part's value does.
+stopifnot(identical(k1, chain_season_key(list(equity = "c", code = "a", events = "b"))))
+stopifnot(!identical(k1, chain_season_key(list(code = "a", events = "b", equity = "d"))))
+stopifnot(!identical(k1, chain_season_key(list(code = "a", events = "b", equity = "c", wpa = "none"))))
+# A part that is NA, empty, unnamed or not one string is refused, never hashed.
+for (bad in list(list(code = NA_character_), list(code = ""), list("a"), list(code = c("a", "b")), list(code = 1))) {
+  stopifnot(inherits(tryCatch(chain_season_key(bad), error = function(e) e), "error"))
+}
+# chain_hash sees a one-value change in a data frame, and row order.
+df <- data.frame(match_id = c("m1", "m2"), v = c(1, 2))
+stopifnot(identical(chain_hash(as.list(df)), chain_hash(as.list(df))))
+stopifnot(!identical(chain_hash(as.list(df)), chain_hash(as.list(transform(df, v = c(1, 2.0001))))))
+stopifnot(!identical(chain_hash(as.list(df)), chain_hash(as.list(df[2:1, ]))))
+
+# Keys file round trip; unreadable or missing means "no keys".
+kf <- tempfile(fileext = ".json")
+stopifnot(identical(chain_keys_read(kf), character(0)))
+keys <- c("chains-ENG-2024-25.parquet" = k1, "chains-ENG-2025-26.parquet" = "zz")
+chain_keys_write(keys, kf)
+stopifnot(identical(chain_keys_read(kf)[names(keys)], keys))
+writeLines("not json {", kf); stopifnot(identical(chain_keys_read(kf), character(0)))
+writeLines("[1, 2]", kf);     stopifnot(identical(chain_keys_read(kf), character(0)))
+writeLines('{"a.parquet": "k", "b.parquet": 3, "c.parquet": ""}', kf)
+stopifnot(identical(chain_keys_read(kf), c("a.parquet" = "k")))
+
+# Skip needs BOTH an equal stored key and the uploaded copy still present.
+yes <- function(f) TRUE; no <- function(f) FALSE
+stopifnot(chain_season_can_skip("chains-ENG-2024-25.parquet", k1, keys, yes))
+stopifnot(!chain_season_can_skip("chains-ENG-2024-25.parquet", k1, keys, no))
+stopifnot(!chain_season_can_skip("chains-ENG-2024-25.parquet", "other", keys, yes))
+stopifnot(!chain_season_can_skip("chains-ESP-2024-25.parquet", k1, keys, yes))        # no stored key
+stopifnot(!chain_season_can_skip("chains-ENG-2024-25.parquet", k1, character(0), yes))
+stopifnot(!chain_season_can_skip("chains-ENG-2024-25.parquet", k1, keys, function(f) stop("network")))
+stopifnot(!chain_season_can_skip("chains-ENG-2024-25.parquet", k1, keys, function(f) NA))
+# The remote check is not made when the keys differ.
+called <- FALSE
+invisible(chain_season_can_skip("chains-ENG-2024-25.parquet", "other", keys, function(f) { called <<- TRUE; TRUE }))
+stopifnot(!called)
+
+# chain_code_hash changes with a script's bytes and refuses a missing script.
+f1 <- tempfile(); f2 <- tempfile(); writeLines("a", f1); writeLines("b", f2)
+h <- chain_code_hash(c(f1, f2)); writeLines("c", f2)
+stopifnot(!identical(h, chain_code_hash(c(f1, f2))))
+stopifnot(inherits(tryCatch(chain_code_hash(c(f1, tempfile())), error = function(e) e), "error"))
+
 cat("PASS: test_chain_seasons.R\n")
