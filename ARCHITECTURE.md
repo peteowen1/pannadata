@@ -125,25 +125,13 @@ data/                                        (gitignored)
 │   ├── events_consolidated/events_{league}.parquet  Per-league (too large to merge)
 │   ├── opta-manifest.parquet                      Incremental scrape tracker
 │   └── opta-manifest.parquet.backup               Corruption recovery
-├── understat/
-│   ├── {table_type}/{league}/{season}.parquet
-│   └── understat-manifest.parquet
-└── fbref/
-    ├── {table_type}/{league}/{season}/{match_id}.rds
-    └── {table_type}/{league}/{season}.parquet
 ```
 
 ## Blog Data Builder
 
 `build-blog-data.yml` runs after predictions complete. Downloads ratings and prediction outputs, enriches them, and uploads to Cloudflare R2.
 
-**Processing steps** (each runs as a separate R script):
-
-1. `build_blog_data.R` — Ratings parquet from seasonal xRAPM + SPM
-2. `build_player_meta.R` — Player metadata (team, position) from lineups
-3. `build_shot_data.R` — Shots parquet from shot_events (optional xG enrichment)
-4. `rebuild_match_stats.R` — Match stats per league (one at a time, Arrow lazy eval)
-5. `build_chains_ci.R` — Chain parquets per league (one at a time to avoid OOM)
+**Processing steps**: see the steps of `.github/workflows/build-blog-data.yml` and the blog deliverables table in [`CLAUDE.md`](CLAUDE.md), which list the scripts, the outputs and the `dry_run` input.
 
 **Memory strategy**: Lazy downloads (fetch files on demand), per-league processing to stay within GHA runner limits.
 
@@ -154,20 +142,13 @@ data/                                        (gitignored)
 | Source | Delay | Notes |
 |--------|-------|-------|
 | Opta | 1s between requests | Paginated by 2-month date ranges |
-| Understat | 3s between requests | Smart ID scanning |
-| FBref | 4s between requests | Must run from non-GitHub-Actions IP |
 
 ## Connection to panna
 
 Pannadata's primary output is GitHub Releases consumed by the panna R package:
 
 ```r
-panna::pb_download_source("opta")      # Download from opta-latest release
-panna::pb_download_source("understat") # Download from understat-latest release
-panna::pb_download_source("fbref")     # Download from fbref-latest release
-panna::pb_download_source("all")       # Download everything
+panna::pb_download_opta()  # Download from opta-latest release (fresh clone and incremental sync)
 ```
-
-The Understat and FBref scrapers install panna from `peteowen1/panna@dev` (not main), so dev-breaking changes can affect production scraping.
 
 Cross-repo dispatch events chain workflows automatically (see [`../ARCHITECTURE.md`](../ARCHITECTURE.md) for the full trigger map).
