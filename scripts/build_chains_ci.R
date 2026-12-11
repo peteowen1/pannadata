@@ -416,6 +416,51 @@ build_chain_table <- function(ev, comp, warn_no_overlap = TRUE,
   list(chains = chains, failure = NULL)
 }
 
+# Past-season files whose inputs are unchanged are not rebuilt (see "skipping
+# unchanged past-season files" in chain_seasons.R). The keys of the last
+# UPLOADED copies sit beside them on R2; the workflow uploads this run's keys
+# only after every parquet upload succeeded, so a key never describes a file
+# that did not reach R2. CHAINS_FORCE_SEASON_REBUILD=1 ignores the stored keys.
+CHAINS_R2_BASE <- Sys.getenv("CHAINS_R2_BASE", "https://data.inthegame.blog/football/")
+force_season_rebuild <- identical(Sys.getenv("CHAINS_FORCE_SEASON_REBUILD"), "1")
+chains_code_hash <- chain_code_hash(file.path("scripts", c(
+  "build_chains_ci.R", "chain_numbering.R", "chain_seasons.R", "league_config.R",
+  "strip_parquet_r_metadata.R")))
+prev_season_keys <- character(0)
+if (force_season_rebuild) {
+  cat("Past-season keys: ignored (CHAINS_FORCE_SEASON_REBUILD=1), every season file is rebuilt\n")
+} else {
+  keys_tmp <- tempfile(fileext = ".json")
+  # The query string defeats the CDN's 5-minute cache of the keys file.
+  dl_problem <- NULL
+  got <- tryCatch(
+    utils::download.file(paste0(CHAINS_R2_BASE, CHAINS_KEYS_FILE, "?t=", as.integer(Sys.time())),
+                         keys_tmp, quiet = TRUE, mode = "wb") == 0L,
+    error = function(e) { dl_problem <<- conditionMessage(e); FALSE },
+    warning = function(w) { dl_problem <<- conditionMessage(w); FALSE })
+  if (got) prev_season_keys <- chain_keys_read(keys_tmp)
+  cat("Past-season keys: ", length(prev_season_keys), " stored",
+      if (!got) paste0(" (keys file not read, every season file is rebuilt: ", dl_problem, ")") else "", "\n", sep = "")
+}
+new_season_keys <- character(0)
+kept_season_keys <- character(0)
+n_season_built <- 0L; n_season_kept <- 0L
+season_file_on_r2 <- function(file_name) {
+  h <- curlGetHeaders(paste0(CHAINS_R2_BASE, file_name, "?t=", as.integer(Sys.time())), timeout = 30)
+  identical(attr(h, "status"), 200L)
+}
+# Rows of a (match_id, ...) lookup for one set of matches, hashed. NULL lookup
+# (the optional input is absent this run) hashes as "none", so a run without
+# WPA never matches a key made with it.
+lookup_hash <- function(df, match_ids) {
+  if (is.null(df)) return("none")
+  # Without match_id every cut would be empty and hash alike.
+  stopifnot("match_id" %in% names(df))
+  # Plain list of columns: the hash then ignores the table class (tibble,
+  # data.table and its session-specific self-reference attribute).
+  chain_hash(as.list(as.data.frame(df[which(df$match_id %in% match_ids), ])))
+}
+
 for (comp in blog_comps) {
   event_file <- file.path(src_dir, paste0("events_", comp, ".parquet"))
 
@@ -483,6 +528,8 @@ for (comp in blog_comps) {
   # (large comps), its chains are reused instead of rebuilt.
   for (s in season_file_seasons) {
     s_path <- chain_season_file(league_code, s, out_dir)
+    # NULL unless this iteration builds the file from its own events slice.
+    s_key <- NULL
     tryCatch({
       if (identical(main_seasons, s)) {
         s_chains <- chains
@@ -493,6 +540,35 @@ for (comp in blog_comps) {
         s_eq_file <- chain_equity_file(s, src_dir)
         s_has_eq_file <- file.exists(s_eq_file)
         s_equity <- if (s_has_eq_file) load_equity_lookup(s_eq_file, unique(s_ev$match_id)) else main_equity
+        # Everything this file's rows are computed from (build_chain_table()
+        # reads exactly these). Unchanged since the uploaded copy: keep it.
+        s_mids <- unique(s_ev$match_id)
+        s_key <- tryCatch(chain_season_key(list(
+          code = chains_code_hash,
+          events = chain_hash(as.list(as.data.frame(s_ev))),
+          equity = if (is.null(s_equity)) "none" else lookup_hash(s_equity$lookup, s_mids),
+          equity_own_file = if (s_has_eq_file) "yes" else "no",
+          wpa = if (has_wpa) lookup_hash(wpa_lookup, s_mids) else "none",
+          shot_xg = if (has_shot_xg) {
+            sx_rows <- sub("\\|.*$", "", shot_xg$key) %in% s_mids
+            chain_hash(list(shot_xg$key[sx_rows], shot_xg$xg[sx_rows], shot_xg$xgot[sx_rows]))
+          } else "none",
+          match_teams = lookup_hash(match_teams, s_mids),
+          team_names = chain_hash(as.list(as.data.frame(
+            global_team_map[which(global_team_map$team_id %in% unique(s_ev$team_id)), ])))
+        )), error = function(e) {
+          # No key means no skip and no stored key: the file is built as before.
+          message("  season ", s, ": could not compute the skip key (", conditionMessage(e), "), building the file")
+          NULL
+        })
+        if (!is.null(s_key) && chain_season_can_skip(basename(s_path), s_key, prev_season_keys, season_file_on_r2)) {
+          kept_season_keys[basename(s_path)] <- s_key
+          new_season_keys[basename(s_path)] <- s_key
+          n_season_kept <- n_season_kept + 1L
+          cat("  season ", s, ": inputs unchanged, kept the R2 copy of ", basename(s_path), "\n", sep = "")
+          rm(s_ev, s_equity)
+          next
+        }
         s_res <- build_chain_table(s_ev, comp, warn_no_overlap = FALSE,
                                    equity = s_equity,
                                    warn_no_equity_overlap = s_has_eq_file)
@@ -505,6 +581,12 @@ for (comp in blog_comps) {
       }
       write_parquet(s_chains, s_path)
       cat("  season ", s, ": ", nrow(s_chains), " chains -> ", s_path, "\n", sep = "")
+      # s_key is set only for a file built from its own events slice (not the
+      # newest season reusing the main table, which is rebuilt every run).
+      if (!is.null(s_key)) {
+        new_season_keys[basename(s_path)] <- s_key
+        n_season_built <- n_season_built + 1L
+      }
     }, error = function(e) {
       join_failures <<- c(join_failures,
                           sprintf("%s (season %s): %s", comp, s, conditionMessage(e)))
@@ -527,6 +609,24 @@ for (comp in blog_comps) {
   # Delete event file to save disk space in CI
   unlink(event_file)
 }
+
+# Two keys files for the workflow's upload step. Written even when a comp
+# failed: a failed file has no key here, so it is rebuilt next run.
+# - chains-season-keys-kept.json (not in blog/): keys of the files KEPT this
+#   run. Uploaded BEFORE any parquet, so that if the upload stops part-way a
+#   rebuilt file that did reach R2 has no stored key (an old key beside a newer
+#   file could match again after a revert, and skip a stale file).
+# - blog/chains-season-keys.json: every key, uploaded after the parquets.
+# A failed write must not stop the script before the failure marker below; with
+# no files the workflow stores an empty key set and everything is rebuilt.
+tryCatch({
+  chain_keys_write(kept_season_keys, "chains-season-keys-kept.json")
+  chain_keys_write(new_season_keys, file.path(out_dir, CHAINS_KEYS_FILE))
+}, error = function(e) {
+  unlink(c("chains-season-keys-kept.json", file.path(out_dir, CHAINS_KEYS_FILE)))
+  cat("::warning::past-season chains keys not written (", conditionMessage(e), "): every season file is rebuilt next run\n", sep = "")
+})
+cat("\nPast-season files: ", n_season_built, " built, ", n_season_kept, " kept from R2 (inputs unchanged)\n", sep = "")
 
 # Healthy comps are built and uploaded above; now fail the run if any comp's
 # equity/wpa join breached a guard, so CI goes red with the full offender list.

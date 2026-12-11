@@ -10,6 +10,10 @@ on:
         description: "Dry run: build and gate, but upload nothing to R2"
         type: boolean
         default: false
+      rebuild_past_chains:
+        description: "Rebuild every past-season chains file, even if its inputs are unchanged"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [predictions-complete]
 
@@ -768,6 +772,9 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          # "1" rebuilds every past-season chains file even when its inputs
+          # are unchanged (manual runs only; see chain_seasons.R).
+          CHAINS_FORCE_SEASON_REBUILD: ${{ (inputs.rebuild_past_chains == true || inputs.rebuild_past_chains == 'true') && '1' || '0' }}
         run: |
           if [ -f source/opta_lineups.parquet ]; then
             Rscript scripts/build_chains_ci.R
@@ -975,7 +982,22 @@ jobs:
           # explicitly (not left to set -e) so the manifest gate can't be
           # defeated by a future || true / if-wrap around the upload call.
           upload_errors=0
-          vb_sh_r2_upload_all "inthegame-data/football" blog/*.parquet || upload_errors=1
+          # Past-season chains keys, step 1 of 2 (build_chains_ci.R): before any
+          # parquet, store only the keys of the files KEPT this run (none if the
+          # chains step did not finish). If the upload below stops part-way, a
+          # rebuilt chains file already on R2 then has no stored key and is
+          # rebuilt next run, instead of sitting beside the key of its older
+          # version. Step 2, the full keys file, follows the parquets.
+          keys_pre_dir=$(mktemp -d)
+          if [ -f chains-season-keys-kept.json ]; then
+            cp chains-season-keys-kept.json "$keys_pre_dir/chains-season-keys.json"
+          else
+            echo '{}' > "$keys_pre_dir/chains-season-keys.json"
+          fi
+          vb_sh_r2_upload_all "inthegame-data/football" "$keys_pre_dir/chains-season-keys.json" || upload_errors=1
+          if [ "$upload_errors" -eq 0 ]; then
+            vb_sh_r2_upload_all "inthegame-data/football" blog/*.parquet || upload_errors=1
+          fi
           # The live worker's weak-foot table (JSON, not parquet), when built.
           if [ "$upload_errors" -eq 0 ] && [ -f blog/shot-foot-history.json ]; then
             vb_sh_r2_upload_all "inthegame-data/football" blog/shot-foot-history.json || upload_errors=1
@@ -985,6 +1007,12 @@ jobs:
           # that this index no longer names stay on R2, unread.
           if [ "$upload_errors" -eq 0 ] && [ -f blog/game-logs-all-by-player-index.json ]; then
             vb_sh_r2_upload_all "inthegame-data/football" blog/game-logs-all-by-player-index.json || upload_errors=1
+          fi
+          # Past-season chains keys, step 2 of 2: every key, only after every
+          # parquet above succeeded, so a key on R2 never describes a file
+          # that did not get there.
+          if [ "$upload_errors" -eq 0 ] && [ -f blog/chains-season-keys.json ]; then
+            vb_sh_r2_upload_all "inthegame-data/football" blog/chains-season-keys.json || upload_errors=1
           fi
           if [ "$upload_errors" -gt 0 ]; then
             echo "::error::R2 upload failed (fail-fast) — bus_manifest.json NOT updated; previous manifest remains the commit record"
