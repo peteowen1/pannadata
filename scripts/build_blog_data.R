@@ -270,37 +270,50 @@ if (file.exists(gl_path)) {
     names(game_logs)[names(game_logs) == "panna_value_p90"] <- "piero_value_p90"
   }
   # Only pull columns that don't already exist in xrapm/spm (to avoid collisions).
-  # panna/offense/defense/spm_overall/panna_percentile are excluded — those come from xrapm+spm.
+  # panna/offense/defense/spm_overall/panna_percentile are excluded (those come from xrapm+spm).
   extra_cols <- intersect(
     c("epv_total",
       "epv_total_adj", "epv_offensive_adj", "epv_defensive_adj", "opp_adj",
       "epv_passing", "epv_shooting", "epv_dribbling",
       "epv_aerial", "epv_keeping", "epv_defending",
-      "wpa_total", "wpa_as_actor", "wpa_as_receiver",
-      "psv", "osv", "dsv", "piero_value_p90"),
+      "net_goals", "ng_offensive", "ng_defensive",
+      "wpa_total", "wpa_as_actor", "wpa_as_receiver", "wpa_neutral",
+      "psv", "osv", "dsv", "piero_value_p90",
+      "gsaa", "goals_minus_xgot", "placement_added",
+      "aerial_woe_per90", "aerial_poss_woe_per90",
+      "takeon_woe_per90", "tackle_poss_woe_per90", "containment_woe_per90"),
     names(game_logs)
   )
   if (length(extra_cols) > 0 && dedup_key %in% names(game_logs) &&
       "total_minutes" %in% names(game_logs)) {
     gl_dt <- data.table::as.data.table(game_logs)
-    # piero_value_p90 is already a per-90 rate — average weighted by minutes.
-    # Everything else is per-match credit — sum then divide by season minutes * 90.
-    # Each rate divides by the minutes of the games where that column has a
-    # value: since panna R007, a game with no PSV carries NA psv/piero rather
-    # than 0, and its minutes must not dilute the player's rate.
-    rate_cols <- setdiff(extra_cols, "piero_value_p90")
+    # Columns already expressed as per-90 rates are averaged weighted by minutes
+    # (over non-NA rows). Additive per-match credit columns are summed and
+    # scaled to per-90 using the minutes of non-NA games.
+    already_p90 <- intersect(
+      c("piero_value_p90",
+        "aerial_woe_per90", "aerial_poss_woe_per90",
+        "takeon_woe_per90", "tackle_poss_woe_per90", "containment_woe_per90"),
+      extra_cols
+    )
+    rate_cols <- setdiff(extra_cols, already_p90)
     min_cols <- paste0(".min_", rate_cols)
-    agg <- gl_dt[, c(
-      lapply(.SD, \(x) sum(x, na.rm = TRUE)),
-      stats::setNames(lapply(.SD, \(x) sum(total_minutes[!is.na(x)], na.rm = TRUE)),
-                      min_cols)
-    ), by = dedup_key, .SDcols = rate_cols]
-    if ("piero_value_p90" %in% extra_cols) {
-      pvp_agg <- gl_dt[!is.na(piero_value_p90), .(
-        piero_value_p90 = sum(piero_value_p90 * total_minutes, na.rm = TRUE) /
+    agg <- if (length(rate_cols) > 0) {
+      gl_dt[, c(
+        lapply(.SD, \(x) sum(x, na.rm = TRUE)),
+        stats::setNames(lapply(.SD, \(x) sum(total_minutes[!is.na(x)], na.rm = TRUE)),
+                        min_cols)
+      ), by = dedup_key, .SDcols = rate_cols]
+    } else {
+      unique(gl_dt[, ..dedup_key])
+    }
+    for (pcol in already_p90) {
+      p_agg <- gl_dt[!is.na(get(pcol)), .(
+        val = sum(get(pcol) * total_minutes, na.rm = TRUE) /
           pmax(sum(total_minutes, na.rm = TRUE), 1)
       ), by = dedup_key]
-      agg <- merge(agg, pvp_agg, by = dedup_key, all.x = TRUE)
+      data.table::setnames(p_agg, "val", pcol)
+      agg <- merge(agg, p_agg, by = dedup_key, all.x = TRUE)
     }
     for (i in seq_along(rate_cols)) {
       col <- rate_cols[i]
@@ -310,10 +323,10 @@ if (file.exists(gl_path)) {
         value = ifelse(mins > 0, round(agg[[col]] / mins * 90, 4), NA_real_)
       )
     }
-    if ("piero_value_p90" %in% extra_cols) {
-      data.table::set(agg, j = "piero_value_p90", value = round(agg$piero_value_p90, 4))
+    for (pcol in already_p90) {
+      data.table::set(agg, j = pcol, value = round(agg[[pcol]], 4))
     }
-    agg[, (min_cols) := NULL]
+    if (length(min_cols) > 0) agg[, (min_cols) := NULL]
     gl_extra <- as.data.frame(agg)
     cat("game-logs enrichment:", nrow(gl_extra), "players,",
         length(extra_cols), "columns\n")
@@ -413,8 +426,12 @@ panna_ratings <- enriched |>
       "epv_total_adj", "epv_offensive_adj", "epv_defensive_adj", "opp_adj",
       "epv_passing", "epv_shooting", "epv_dribbling",
       "epv_aerial", "epv_keeping", "epv_defending",
-      "wpa_total", "wpa_as_actor", "wpa_as_receiver",
-      "psv", "osv", "dsv", "piero_value_p90"
+      "net_goals", "ng_offensive", "ng_defensive",
+      "wpa_total", "wpa_as_actor", "wpa_as_receiver", "wpa_neutral",
+      "psv", "osv", "dsv", "piero_value_p90",
+      "gsaa", "goals_minus_xgot", "placement_added",
+      "aerial_woe_per90", "aerial_poss_woe_per90",
+      "takeon_woe_per90", "tackle_poss_woe_per90", "containment_woe_per90"
     )),
     # Raw (prior-free) RAPM — panna#165, transparency companion to
     # panna/xrapm/offense/defense above. any_of() so the build still works
@@ -528,7 +545,7 @@ if (file.exists(lineups_path)) {
   #
   # The blocklist is a keyword regex SHIM. The authoritative type is Opta's
   # `competitionFormat` (Domestic league/cup/super cup, International cup), present
-  # in scripts/opta/all_competitions.json — but that file covers only a minority of
+  # in the since-removed scripts/opta/all_competitions.json (see git history) - it covered only a minority of
   # our lineup comps, and the comprehensive opta_entitlement_catalog.csv lacks the
   # field. PROPER FIX: add competition_format to build_entitlement_catalog.py and
   # look it up here. Until then this is a best-effort blocklist validated against the

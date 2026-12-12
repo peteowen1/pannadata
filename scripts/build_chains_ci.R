@@ -70,17 +70,39 @@ if (has_equity) {
 wpa_files <- list.files(src_dir,
                          pattern = "^action_wpa_.*\\.parquet$",
                          full.names = TRUE)
-has_wpa <- length(wpa_files) > 0
-if (has_wpa) {
+has_wpa <- FALSE
+wpa_lookup <- NULL
+wpa_match_ids <- character(0)
+if (length(wpa_files) > 0) {
   cat("Loading WPA from", length(wpa_files), "shard(s)...\n")
-  wpa_lookup <- normalize_keys(
-    data.table::rbindlist(lapply(wpa_files, read_parquet),
-                          use.names = TRUE, fill = TRUE))
-  wpa_match_ids <- unique(wpa_lookup$match_id)
-  cat("WPA loaded:", nrow(wpa_lookup), "actions across",
-      length(wpa_match_ids), "matches\n")
+  wpa_parts <- lapply(wpa_files, function(f) {
+    d <- read_parquet(f)
+    if (!"event_id" %in% names(d) && "original_event_id" %in% names(d)) {
+      names(d)[names(d) == "original_event_id"] <- "event_id"
+    }
+    req <- c("match_id", "event_id", "wp", "wpa", "wpa_actor", "wpa_receiver")
+    miss <- setdiff(req, names(d))
+    if (length(miss) > 0) {
+      cat("::warning::Skipping ", basename(f), " (missing columns: ",
+          paste(miss, collapse = ", "), ")\n", sep = "")
+      return(NULL)
+    }
+    d[, req, drop = FALSE]
+  })
+  wpa_parts <- Filter(Negate(is.null), wpa_parts)
+  if (length(wpa_parts) > 0) {
+    wpa_lookup <- normalize_keys(
+      data.table::rbindlist(wpa_parts, use.names = TRUE, fill = TRUE))
+    wpa_lookup <- unique(wpa_lookup, by = c("match_id", "event_id"))
+    wpa_match_ids <- unique(wpa_lookup$match_id)
+    has_wpa <- nrow(wpa_lookup) > 0
+    cat("WPA loaded:", nrow(wpa_lookup), "actions across",
+        length(wpa_match_ids), "matches\n")
+  } else {
+    cat("::warning::All action_wpa_*.parquet shards lacked required columns (event_id) - chains will not include per-action WPA\n")
+  }
 } else {
-  cat("No action_wpa_*.parquet files — chains will not include per-action WPA\n")
+  cat("No action_wpa_*.parquet files - chains will not include per-action WPA\n")
 }
 
 # Per-shot model xG for chain shot rows (inthegame-blog#336). The workflow's
