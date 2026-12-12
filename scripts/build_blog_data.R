@@ -260,8 +260,23 @@ if (file.exists(pooled_rapm_raw_path)) {
 # We produce per-90 rates (to match the scale of panna/offense/defense) and join on dedup_key.
 gl_path <- "blog/game-logs.parquet"
 gl_extra <- NULL
+gl_modal_pos <- NULL
 if (file.exists(gl_path)) {
   game_logs <- read_parquet(gl_path)
+  # Modal non-Substitute position from game logs (fallback for non-Big-5
+  # players whose position is NA in player_meta).
+  if (all(c(dedup_key, "position") %in% names(game_logs))) {
+    gp_dt <- data.table::as.data.table(game_logs)[, .(
+      .k = as.character(get(dedup_key)),
+      .pos = trimws(as.character(position))
+    )]
+    gp_dt <- gp_dt[!is.na(.k) & !is.na(.pos) & nzchar(.pos) & .pos != "Substitute"]
+    if (nrow(gp_dt) > 0L) {
+      gp_cnt <- gp_dt[, .N, by = .(.k, .pos)]
+      data.table::setorder(gp_cnt, .k, -N, .pos)
+      gl_modal_pos <- unique(gp_cnt, by = ".k")[, .(.k, gl_pos = .pos)]
+    }
+  }
   # Transition shim (2026-07-07): panna_value -> piero_value column rename.
   # Tolerate an old-vintage game-logs parquet (pre-rename) so the blog build
   # never breaks on ordering between the panna deploy and parquet migration.
@@ -510,10 +525,36 @@ stopifnot(
 # See pannaverse/PIERO-POOL-INDEPENDENCE.md.
 RECENCY_DAYS <- 548L  # ~18 months
 lineups_path <- "source/opta_lineups.parquet"
+lu_modal_pos <- NULL
 if (file.exists(lineups_path)) {
-  lu <- arrow::read_parquet(lineups_path, col_select = c(dedup_key, "match_date", "competition", "team_id", "team_name"))
+  lu_schema_cols <- names(arrow::open_dataset(lineups_path))
+  lu_want <- intersect(c(dedup_key, "match_date", "competition", "team_id", "team_name",
+                         "position", "is_starter", "minutes_played"), lu_schema_cols)
+  lu <- arrow::read_parquet(lineups_path, col_select = all_of(lu_want))
   lu <- as.data.frame(lu)
   lu[[dedup_key]] <- as.character(lu[[dedup_key]])
+  # Modal non-Substitute position across ALL lineup seasons (covers calendar-year
+  # leagues like MLS/Brazil/Argentina plus Saudi/Championship players missing from
+  # player_meta). Prefers starting appearances, falls back to any non-Sub appearance.
+  if ("position" %in% names(lu)) {
+    lp_dt <- data.table::data.table(
+      .k = lu[[dedup_key]],
+      .pos = trimws(as.character(lu$position)),
+      .st = if ("is_starter" %in% names(lu)) lu$is_starter %in% TRUE else TRUE
+    )
+    lp_dt <- lp_dt[!is.na(.k) & !is.na(.pos) & nzchar(.pos) & .pos != "Substitute"]
+    if (nrow(lp_dt) > 0L) {
+      lp_st <- lp_dt[.st == TRUE, .N, by = .(.k, .pos)]
+      data.table::setorder(lp_st, .k, -N, .pos)
+      lp_st1 <- unique(lp_st, by = ".k")[, .(.k, lu_pos = .pos)]
+      lp_any <- lp_dt[, .N, by = .(.k, .pos)]
+      data.table::setorder(lp_any, .k, -N, .pos)
+      lp_any1 <- unique(lp_any, by = ".k")[, .(.k, lu_pos_any = .pos)]
+      lu_modal_pos <- merge(lp_any1, lp_st1, by = ".k", all.x = TRUE)
+      lu_modal_pos[, lu_pos := data.table::fcoalesce(lu_pos, lu_pos_any)]
+      lu_modal_pos <- lu_modal_pos[, .(.k, lu_pos)]
+    }
+  }
   lu$match_date <- as.Date(substr(as.character(lu$match_date), 1, 10))
   lu <- lu[!is.na(lu$match_date), ]
   ref_date <- max(lu$match_date)
@@ -649,6 +690,39 @@ if (file.exists(lineups_path)) {
   }
   panna_ratings <- dplyr::bind_rows(panna_ratings, recov)
 
+  # Backfill missing non-Big-5 / recovered position tags from modal lineup
+  # position (all seasons, preferring starts) and game-log fallback BEFORE
+  # computing position-stratified ranks and percentiles.
+  if ("position" %in% names(panna_ratings)) {
+    pos_chr <- trimws(as.character(panna_ratings$position))
+    miss_pos <- is.na(pos_chr) | !nzchar(pos_chr) | pos_chr == "Substitute"
+    n_miss_before <- sum(miss_pos)
+    if (n_miss_before > 0L && (!is.null(lu_modal_pos) || !is.null(gl_modal_pos))) {
+      keys_chr <- as.character(panna_ratings[[dedup_key]])
+      fill_pos <- rep(NA_character_, nrow(panna_ratings))
+      if (!is.null(lu_modal_pos)) {
+        m_lu <- match(keys_chr, lu_modal_pos$.k)
+        fill_pos <- lu_modal_pos$lu_pos[m_lu]
+      }
+      if (!is.null(gl_modal_pos)) {
+        m_gl <- match(keys_chr, gl_modal_pos$.k)
+        gl_fill <- gl_modal_pos$gl_pos[m_gl]
+        fill_pos[is.na(fill_pos)] <- gl_fill[is.na(fill_pos)]
+      }
+      can_fill <- miss_pos & !is.na(fill_pos)
+      if (any(can_fill)) {
+        panna_ratings$position[can_fill] <- fill_pos[can_fill]
+      }
+      n_miss_after <- sum(is.na(panna_ratings$position) | !nzchar(trimws(as.character(panna_ratings$position))) |
+                          panna_ratings$position == "Substitute")
+      cat(sprintf("Position backfill: NA/Sub positions reduced %d -> %d (%.1f%% -> %.1f%%; filled %d from lineups/game-logs)\n",
+                  n_miss_before, n_miss_after,
+                  100 * n_miss_before / nrow(panna_ratings),
+                  100 * n_miss_after / nrow(panna_ratings),
+                  sum(can_fill)))
+    }
+  }
+
   # Recompute ranks/percentiles over the UNION (headline career panna).
   panna_ratings <- panna_ratings |>
     mutate(is_active = !is.na(xrapm),
@@ -678,6 +752,26 @@ if (file.exists(lineups_path)) {
   panna_ratings$last_rated_league <- NA_character_
   if (!"last_rated_season" %in% names(panna_ratings))
     panna_ratings$last_rated_season <- latest_season
+  if ("position" %in% names(panna_ratings) && !is.null(gl_modal_pos)) {
+    pos_chr <- trimws(as.character(panna_ratings$position))
+    miss_pos <- is.na(pos_chr) | !nzchar(pos_chr) | pos_chr == "Substitute"
+    if (any(miss_pos)) {
+      m_gl <- match(as.character(panna_ratings[[dedup_key]]), gl_modal_pos$.k)
+      fill_gl <- gl_modal_pos$gl_pos[m_gl]
+      can_fill <- miss_pos & !is.na(fill_gl)
+      if (any(can_fill)) {
+        panna_ratings$position[can_fill] <- fill_gl[can_fill]
+        panna_ratings <- panna_ratings |>
+          group_by(position) |>
+          mutate(panna_rank_position = ifelse(is.na(position), NA_integer_, desc_rank(panna)),
+                 panna_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(panna)),
+                 offense_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(offense)),
+                 defense_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(defense))) |>
+          ungroup()
+        cat(sprintf("Position backfill (game-logs only): filled %d NA/Sub positions\n", sum(can_fill)))
+      }
+    }
+  }
 }
 
 # Current club membership (pannadata#123 / inthegame-blog#566): player_meta's
