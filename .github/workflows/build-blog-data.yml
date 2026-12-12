@@ -194,8 +194,27 @@ jobs:
               echo "::warning::Only $NGP_SEASONS player net-goals breakdown file(s) for $GL_NG_SEASONS game-logs season(s) from 2015-16 — some player-page EPV charts are missing"
             fi
           else
-            echo "::warning::No ng_player_breakdown_*.parquet on blog-latest — player-page EPV chart will be empty"
+            echo "::warning::No ng_player_breakdown_*.parquet on blog-latest - player-page EPV chart will be empty"
           fi
+
+          # Position/league baselines for net goals and WPA play-type breakdowns
+          # (ng_baselines_<season>.parquet -> blog/ng-baselines-<season>.parquet,
+          #  wpa_player_breakdown_<season>.parquet -> blog/wpa-player-breakdown-<season>.parquet,
+          #  wpa_baselines_<season>.parquet -> blog/wpa-baselines-<season>.parquet).
+          for pair in "ng_baselines_:ng-baselines-" "wpa_player_breakdown_:wpa-player-breakdown-" "wpa_baselines_:wpa-baselines-"; do
+            src_pref=${pair%%:*}
+            dst_pref=${pair##*:}
+            CNT=0
+            if gh release download blog-latest -p "${src_pref}*.parquet" -D blog/ 2>/dev/null; then
+              for f in blog/${src_pref}*.parquet; do
+                [ -e "$f" ] || continue
+                suffix=${f#blog/${src_pref}}
+                mv "$f" "blog/${dst_pref}${suffix}"
+                CNT=$((CNT + 1))
+              done
+              echo "Downloaded $CNT ${dst_pref}*.parquet file(s)"
+            fi
+          done
 
           # Shootout WPA (per-player penalty-shootout win-prob-added — optional).
           # Pass straight through to R2 as football/shootout-wpa.parquet for the
@@ -289,17 +308,18 @@ jobs:
             echo "::warning::keeper-style.parquet not available — live keeper PSV cannot build the _kadj stats"
           fi
 
-          # Action WPA (per-action win-probability-added — optional, used by
-          # chain builder for blog match-page WPA without worker calls).
-          # Sharded per league-season as action_wpa_<league>_<season>.parquet
-          # by panna's 06_calculate_wpa.R. Glob-style download — no failure
-          # if absent (chain builder falls back gracefully).
+          # Action WPA (per-action win-probability-added, used by build_chains_ci.R
+          # to join wp/wpa/wpa_actor/wpa_receiver onto chains-{CODE}.parquet).
+          # Check both blog-latest and opta-latest so shards published by either
+          # pipeline reach the chain builder.
           WPA_COUNT=0
-          if gh release download opta-latest -p "action_wpa_*.parquet" -D source/ 2>/dev/null; then
-            WPA_COUNT=$(ls source/action_wpa_*.parquet 2>/dev/null | wc -l)
+          gh release download blog-latest -p "action_wpa_*.parquet" -D source/ --clobber 2>/dev/null || true
+          gh release download opta-latest -p "action_wpa_*.parquet" -D source/ --clobber 2>/dev/null || true
+          WPA_COUNT=$(ls source/action_wpa_*.parquet 2>/dev/null | wc -l)
+          if [ "$WPA_COUNT" -gt 0 ]; then
             echo "Downloaded $WPA_COUNT action_wpa_*.parquet shard(s)"
           else
-            echo "::warning::No action_wpa_*.parquet shards on opta-latest — chains will lack per-action WPA"
+            echo "::warning::No action_wpa_*.parquet shards on blog-latest or opta-latest - chains will lack per-action WPA"
           fi
 
           # Opta shot events (optional — doesn't fail build)

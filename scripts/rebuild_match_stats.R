@@ -24,6 +24,8 @@ xm_path <- "source/opta_xmetrics_bymatch.parquet"
 if (!file.exists(xm_path)) stop("missing ", xm_path, " -- match-stats needs it for xg/npxg/xa (pannadata#134)")
 xm_ds <- open_dataset(xm_path, format = "parquet")
 XM_COLS <- c("xg", "npxg", "xa")
+XM_OPT_COLS <- intersect(c("sum_xpass", "passes_completed", "xpass_overperformance"), names(xm_ds))
+XM_ALL_COLS <- c(XM_COLS, XM_OPT_COLS)
 if (!all(c("match_id", "player_id", XM_COLS) %in% names(xm_ds))) {
   stop("opta_xmetrics_bymatch lacks one of: match_id, player_id, ", paste(XM_COLS, collapse = ", "))
 }
@@ -37,9 +39,12 @@ add_xmetrics <- function(match_stats, code) {
   ids <- unique(match_stats$match_id)
   xm <- xm_ds |>
     filter(match_id %in% ids) |>
-    select(match_id, player_id, all_of(XM_COLS)) |>
+    select(match_id, player_id, all_of(XM_ALL_COLS)) |>
     collect() |>
-    mutate(across(all_of(XM_COLS), \(v) round(v, 3)))
+    mutate(across(all_of(intersect(c("xg", "npxg", "xa", "sum_xpass", "xpass_overperformance"), XM_ALL_COLS)), \(v) round(v, 3)))
+  if ("passes_completed" %in% names(xm)) {
+    xm$passes_completed <- as.integer(round(xm$passes_completed))
+  }
   n_dup <- sum(duplicated(xm[, c("match_id", "player_id")]))
   if (n_dup > 0) stop("match-stats-", code, ": opta_xmetrics_bymatch has ", n_dup, " duplicate (match_id, player_id) rows")
   n0 <- nrow(match_stats)
