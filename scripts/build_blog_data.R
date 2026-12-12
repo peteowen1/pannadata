@@ -528,7 +528,7 @@ if (file.exists(lineups_path)) {
   #
   # The blocklist is a keyword regex SHIM. The authoritative type is Opta's
   # `competitionFormat` (Domestic league/cup/super cup, International cup), present
-  # in scripts/opta/all_competitions.json — but that file covers only a minority of
+  # in the since-removed scripts/opta/all_competitions.json (see git history) - it covered only a minority of
   # our lineup comps, and the comprehensive opta_entitlement_catalog.csv lacks the
   # field. PROPER FIX: add competition_format to build_entitlement_catalog.py and
   # look it up here. Until then this is a best-effort blocklist validated against the
