@@ -788,7 +788,7 @@ jobs:
               pred <- read_parquet("blog/predictions.parquet")
               pred_enriched <- pred |>
                 left_join(match_xg |> select(match_id, xg_home, xg_away), by = "match_id")
-              write_parquet(pred_enriched, "blog/predictions.parquet")
+              write_parquet(pred_enriched, "blog/predictions.parquet", compression = "snappy")
               n_xg <- sum(!is.na(pred_enriched$xg_home))
               cat("predictions enriched:", n_xg, "/", nrow(pred_enriched), "matches have xG\n")
             '
@@ -895,7 +895,7 @@ jobs:
             day <- as.Date(substr(as.character(pred$match_date), 1, 10))
             recent <- pred[!is.na(day) & day >= Sys.Date() - 450, ]
             if (nrow(recent) < 100) stop("only ", nrow(recent), " recent prediction rows - not writing a thin file")
-            write_parquet(recent, "blog/predictions-recent.parquet")
+            write_parquet(recent, "blog/predictions-recent.parquet", compression = "snappy")
             cat("predictions-recent:", nrow(recent), "of", nrow(pred), "rows, since", format(Sys.Date() - 450), "\n")
           '
 
