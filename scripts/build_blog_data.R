@@ -846,16 +846,17 @@ panna_ratings$last_dom_league <- NULL   # working columns, not published
 panna_ratings$last_dom_team_id <- NULL
 panna_ratings$last_dom_date <- NULL
 
-# ── M7b_BayesPrior_Age inactivity projection + concave age delta (panna#580) ─
+# ── M7b_EMALag_PooledAge inactivity projection + Unbiased EMA-Lag age delta (panna#581) ─
 # Applied BEFORE Piero and final ranking so inactive/layoff players shrink
 # smoothly toward replacement (using cross-league opta_lineups W_last &
 # last_match_date so cross-league transfers never suffer fake gaps) and receive
-# the OOS-validated additive longitudinal concave age delta (peak = 25.6,
-# DOB from source/opta_players.parquet; missing DOB -> 0 delta).
+# the OOS-validated additive Unbiased EMA-Lag concave age delta
+# `mu_age(age_as_of) - mu_age_ema` (peak = 25.6, DOB from
+# source/opta_players.parquet; graceful fallback to gap-only when mu_age_ema is
+# unavailable, and 0 delta when DOB is missing).
 m7b_age_delta <- rep(0, nrow(panna_ratings))
 if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_ratings) &&
     dedup_key == "player_id") {
-  w_last_dt <- compute_lineup_w_last(lu, ref_date)
   dob_path <- "source/opta_players.parquet"
   dob_df <- if (file.exists(dob_path)) {
     as.data.frame(read_parquet(dob_path, col_select = any_of(c("player_id", "dob", "date_of_birth"))))
@@ -863,18 +864,28 @@ if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_rat
     cat("::warning::source/opta_players.parquet absent — M7b age delta will be 0 (inactivity decay still applied)\n")
     NULL
   }
+  w_last_dt <- compute_lineup_w_last(lu, ref_date, dob_df = dob_df)
+  gl_mu_ema_dt <- if (exists("game_logs") && !is.null(dob_df) &&
+                      all(c("player_id", "match_date") %in% names(game_logs))) {
+    compute_player_mu_age_ema(game_logs, dob_df = dob_df, ref_date = ref_date)
+  } else {
+    NULL
+  }
   m7b <- compute_m7b_age_factors(
     player_id = panna_ratings$player_id,
     last_match_date = panna_ratings$last_match_date,
     ref_date = ref_date,
     w_last_dt = w_last_dt,
-    dob_df = dob_df
+    dob_df = dob_df,
+    mu_age_ema_dt = gl_mu_ema_dt,
+    age_mode = "ema_lag"
   )
   sh <- m7b$shrink
   m7b_age_delta <- m7b$age_delta
 
   # Helper: shrink (total, off, def) toward replacement mean (split 65/35)
-  # preserving total == off + def identically, then optionally add age_delta.
+  # preserving total == off + def identically after 4dp rounding, then
+  # optionally add age_delta.
   .apply_m7b_triple <- function(df, tot_col, off_col, def_col, mu_repl, delta = NULL, off_share = 0.65) {
     if (!tot_col %in% names(df)) return(df)
     has_split <- all(c(off_col, def_col) %in% names(df))
@@ -883,13 +894,18 @@ if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_rat
       def_r <- (1 - off_share) * mu_repl
       o_new <- off_r + sh * (df[[off_col]] - off_r)
       d_new <- def_r + sh * (df[[def_col]] - def_r)
+      tot_fb <- mu_repl + sh * (df[[tot_col]] - mu_repl)
       if (!is.null(delta)) {
         o_new <- o_new + off_share * delta
         d_new <- d_new + (1 - off_share) * delta
+        tot_fb <- tot_fb + delta
       }
-      df[[off_col]] <- round(o_new, 4)
-      df[[def_col]] <- round(d_new, 4)
-      df[[tot_col]] <- round(o_new + d_new, 4)
+      o_r <- round(o_new, 4)
+      d_r <- round(d_new, 4)
+      both_ok <- is.finite(o_r) & is.finite(d_r)
+      df[[off_col]] <- o_r
+      df[[def_col]] <- d_r
+      df[[tot_col]] <- ifelse(both_ok, round(o_r + d_r, 4), round(tot_fb, 4))
     } else {
       v_new <- mu_repl + sh * (df[[tot_col]] - mu_repl)
       if (!is.null(delta)) v_new <- v_new + delta
@@ -907,7 +923,7 @@ if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_rat
   sd_panna <- stats::sd(panna_ratings$panna[is.finite(panna_ratings$panna)])
   if (!is.finite(sd_panna) || sd_panna <= 0) sd_panna <- 0.0374
 
-  # 1. Career Panna (uses calibrated FOOTBALL_M7B_MU_REPL = -0.0367 + additive age delta)
+  # 1. Career Panna (uses calibrated FOOTBALL_M7B_MU_REPL = -0.03787 + Unbiased EMA-Lag age delta)
   panna_ratings <- .apply_m7b_triple(
     panna_ratings, "panna", "offense", "defense",
     mu_repl = FOOTBALL_M7B_MU_REPL, delta = m7b_age_delta
@@ -955,13 +971,18 @@ if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_rat
     ungroup() |>
     arrange(panna_rank)
 
+  u21_mask <- is.finite(m7b$age_now) & m7b$age_now < 21
+  o36_mask <- is.finite(m7b$age_now) & m7b$age_now >= 36
   cat(sprintf(
-    "M7b_BayesPrior_Age: ref %s | DOB matched %d/%d (%.1f%%) | >180d inactive %d | mean shrink(>180d) %.3f | mean age_delta(>180d) %+.5f\n",
+    "M7b_EMALag_PooledAge: ref %s | DOB %d/%d (%.1f%%) | EMA-lag %d | >180d %d (shrink %.3f, delta %+.5f) | U21 delta %+.5f | 36+ delta %+.5f\n",
     as.character(ref_date), m7b$n_dob, nrow(panna_ratings),
     100 * m7b$n_dob / nrow(panna_ratings),
+    m7b$n_ema_lag,
     sum(m7b$days_inactive > 180),
     mean(sh[m7b$days_inactive > 180], na.rm = TRUE),
-    mean(m7b_age_delta[m7b$days_inactive > 180], na.rm = TRUE)
+    mean(m7b_age_delta[m7b$days_inactive > 180], na.rm = TRUE),
+    mean(m7b_age_delta[u21_mask], na.rm = TRUE),
+    mean(m7b_age_delta[o36_mask], na.rm = TRUE)
   ))
 }
 
