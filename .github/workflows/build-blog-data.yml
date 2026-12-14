@@ -363,6 +363,14 @@ jobs:
             echo "::warning::squads.parquet not available — team/league stay end-of-last-rated-season"
           fi
 
+          # Player DOB register (opta_players.parquet) for M7b_BayesPrior_Age
+          # additive longitudinal concave age curve (panna#580, peak = 25.6).
+          if gh release download opta-latest -p "opta_players.parquet" -D source/; then
+            echo "Downloaded opta_players.parquet"
+          else
+            echo "::warning::opta_players.parquet not available — M7b age delta will degrade to 0"
+          fi
+
           # NOTE: opta_player_stats.parquet (247MB) and opta_xmetrics.parquet (10MB) are
           # downloaded lazily by their respective steps to reduce peak memory usage.
 

@@ -6,6 +6,7 @@ source("scripts/league_config.R")
 source("scripts/quality_gates.R")
 source("scripts/current_club.R")
 source("scripts/returning.R")
+source("scripts/m7b_age_project.R")
 
 # Player ratings - latest season xRAPM + SPM
 for (f in c("source/seasonal_xrapm.parquet", "source/seasonal_spm.parquet", "source/player_metadata.parquet")) {
@@ -845,6 +846,125 @@ panna_ratings$last_dom_league <- NULL   # working columns, not published
 panna_ratings$last_dom_team_id <- NULL
 panna_ratings$last_dom_date <- NULL
 
+# ── M7b_BayesPrior_Age inactivity projection + concave age delta (panna#580) ─
+# Applied BEFORE Piero and final ranking so inactive/layoff players shrink
+# smoothly toward replacement (using cross-league opta_lineups W_last &
+# last_match_date so cross-league transfers never suffer fake gaps) and receive
+# the OOS-validated additive longitudinal concave age delta (peak = 25.6,
+# DOB from source/opta_players.parquet; missing DOB -> 0 delta).
+m7b_age_delta <- rep(0, nrow(panna_ratings))
+if (exists("lu") && exists("ref_date") && "last_match_date" %in% names(panna_ratings) &&
+    dedup_key == "player_id") {
+  w_last_dt <- compute_lineup_w_last(lu, ref_date)
+  dob_path <- "source/opta_players.parquet"
+  dob_df <- if (file.exists(dob_path)) {
+    as.data.frame(read_parquet(dob_path, col_select = any_of(c("player_id", "dob", "date_of_birth"))))
+  } else {
+    cat("::warning::source/opta_players.parquet absent — M7b age delta will be 0 (inactivity decay still applied)\n")
+    NULL
+  }
+  m7b <- compute_m7b_age_factors(
+    player_id = panna_ratings$player_id,
+    last_match_date = panna_ratings$last_match_date,
+    ref_date = ref_date,
+    w_last_dt = w_last_dt,
+    dob_df = dob_df
+  )
+  sh <- m7b$shrink
+  m7b_age_delta <- m7b$age_delta
+
+  # Helper: shrink (total, off, def) toward replacement mean (split 65/35)
+  # preserving total == off + def identically, then optionally add age_delta.
+  .apply_m7b_triple <- function(df, tot_col, off_col, def_col, mu_repl, delta = NULL, off_share = 0.65) {
+    if (!tot_col %in% names(df)) return(df)
+    has_split <- all(c(off_col, def_col) %in% names(df))
+    if (has_split) {
+      off_r <- off_share * mu_repl
+      def_r <- (1 - off_share) * mu_repl
+      o_new <- off_r + sh * (df[[off_col]] - off_r)
+      d_new <- def_r + sh * (df[[def_col]] - def_r)
+      if (!is.null(delta)) {
+        o_new <- o_new + off_share * delta
+        d_new <- d_new + (1 - off_share) * delta
+      }
+      df[[off_col]] <- round(o_new, 4)
+      df[[def_col]] <- round(d_new, 4)
+      df[[tot_col]] <- round(o_new + d_new, 4)
+    } else {
+      v_new <- mu_repl + sh * (df[[tot_col]] - mu_repl)
+      if (!is.null(delta)) v_new <- v_new + delta
+      df[[tot_col]] <- round(v_new, 4)
+    }
+    df
+  }
+
+  .repl_mean <- function(x) {
+    v <- x[is.finite(x)]
+    if (!length(v)) return(0)
+    mean(v) - stats::sd(v)
+  }
+
+  sd_panna <- stats::sd(panna_ratings$panna[is.finite(panna_ratings$panna)])
+  if (!is.finite(sd_panna) || sd_panna <= 0) sd_panna <- 0.0374
+
+  # 1. Career Panna (uses calibrated FOOTBALL_M7B_MU_REPL = -0.0367 + additive age delta)
+  panna_ratings <- .apply_m7b_triple(
+    panna_ratings, "panna", "offense", "defense",
+    mu_repl = FOOTBALL_M7B_MU_REPL, delta = m7b_age_delta
+  )
+  # 2. EPR (goals/90 scale: shrink + additive age delta, matching calculate_epr(apply_age=TRUE))
+  if ("epr" %in% names(panna_ratings)) {
+    panna_ratings <- .apply_m7b_triple(
+      panna_ratings, "epr", "epr_offensive", "epr_defensive",
+      mu_repl = .repl_mean(panna_ratings$epr), delta = m7b_age_delta
+    )
+  }
+  # 3. PSR and SPMR: apply M7b inactivity shrinkage + SD-aligned concave age delta
+  # so all four Piero components share the same z-space age shift and Piero stays
+  # a pure function of (panna, psr, spmr, epr) via piero_reference.json.
+  if ("psr" %in% names(panna_ratings)) {
+    sd_psr <- stats::sd(panna_ratings$psr[is.finite(panna_ratings$psr)])
+    psr_delta <- if (is.finite(sd_psr) && sd_psr > 0) (sd_psr / sd_panna) * m7b_age_delta else NULL
+    panna_ratings <- .apply_m7b_triple(
+      panna_ratings, "psr", "osr", "dsr",
+      mu_repl = .repl_mean(panna_ratings$psr), delta = psr_delta
+    )
+  }
+  if ("spmr" %in% names(panna_ratings)) {
+    sd_spmr <- stats::sd(panna_ratings$spmr[is.finite(panna_ratings$spmr)])
+    spmr_delta <- if (is.finite(sd_spmr) && sd_spmr > 0) (sd_spmr / sd_panna) * m7b_age_delta else NULL
+    panna_ratings <- .apply_m7b_triple(
+      panna_ratings, "spmr", "ospmr", "dspmr",
+      mu_repl = .repl_mean(panna_ratings$spmr), delta = spmr_delta
+    )
+  }
+
+  # Recompute headline Panna ranks/percentiles after M7b + age projection
+  panna_ratings <- panna_ratings |>
+    mutate(
+      panna_rank = desc_rank(panna),
+      panna_percentile = pct_rank(panna)
+    ) |>
+    group_by(position) |>
+    mutate(
+      panna_rank_position = ifelse(is.na(position), NA_integer_, desc_rank(panna)),
+      panna_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(panna)),
+      offense_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(offense)),
+      defense_percentile_position = ifelse(is.na(position), NA_real_, pct_rank(defense))
+    ) |>
+    ungroup() |>
+    arrange(panna_rank)
+
+  cat(sprintf(
+    "M7b_BayesPrior_Age: ref %s | DOB matched %d/%d (%.1f%%) | >180d inactive %d | mean shrink(>180d) %.3f | mean age_delta(>180d) %+.5f\n",
+    as.character(ref_date), m7b$n_dob, nrow(panna_ratings),
+    100 * m7b$n_dob / nrow(panna_ratings),
+    sum(m7b$days_inactive > 180),
+    mean(sh[m7b$days_inactive > 180], na.rm = TRUE),
+    mean(m7b_age_delta[m7b$days_inactive > 180], na.rm = TRUE)
+  ))
+}
+
 # ── Piero: pool-independent composite player rating ──────────────────────────
 # Faithful R port of inthegame-blog/football/player-rating.js
 # `computePlayerRating(rows, { scaleTo: "panna" })`. Computed ONCE here over the
@@ -1043,7 +1163,7 @@ if (file.exists(lineups_path) && dedup_key == "player_id" && length(panna_replac
   panna_ratings$squads_last3 <- NA_integer_
 }
 panna_ratings$squad_team_id <- NULL   # working column, not published
-write_parquet(panna_ratings, "blog/ratings.parquet")
+write_parquet(panna_ratings, "blog/ratings.parquet", compression = "snappy")
 cat("ratings:", nrow(panna_ratings), "players (season", latest_season, ")\n")
 
 # player-index.parquet (pannadata#164): player_id, player_name, league from the
@@ -1079,7 +1199,7 @@ tryCatch({
     stop("latest season of ratings-by-season does not reproduce ratings.parquet's active rows (",
          nrow(cur), " vs ", nrow(act), ")")
   }
-  write_parquet(by_season, "blog/ratings-by-season.parquet")
+  write_parquet(by_season, "blog/ratings-by-season.parquet", compression = "snappy")
   cat("ratings-by-season:", nrow(by_season), "player-seasons,",
       length(unique(by_season$season_end_year)), "seasons (",
       min(by_season$season_end_year), "-", max(by_season$season_end_year), ")\n")
