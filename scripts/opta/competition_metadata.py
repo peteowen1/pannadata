@@ -62,7 +62,9 @@ COMPETITION_METADATA = {
     "Tunisian_Ligue_1": {"name": "Tunisian Ligue 1", "country": "Tunisia", "type": "league", "tier": 4},
 
     # Oceania / Americas / Middle East
-    "A_League": {"name": "A-League Men", "country": "Australia", "type": "league", "tier": 3},
+    # tier 2 (was 3) since 2026-12: A_League is in PANNA_LEAGUE_GROUPS and checked
+    # by Published-files freshness (<= 3d lag), so tier 3 caused weekend lags.
+    "A_League": {"name": "A-League Men", "country": "Australia", "type": "league", "tier": 2},
     "Brazilian_Serie_A": {"name": "Brazilian Serie A", "country": "Brazil", "type": "league", "tier": 2},
     "MLS": {"name": "Major League Soccer", "country": "USA", "type": "league", "tier": 2},
     "Liga_MX": {"name": "Liga MX", "country": "Mexico", "type": "league", "tier": 2},
@@ -93,7 +95,8 @@ COMPETITION_METADATA = {
     "AFC_Champions_League_Elite": {"name": "AFC Champions League Elite", "country": "Asia", "type": "cup", "tier": 2},
 
     # African Club Competitions
-    "CAF_CL": {"name": "CAF Champions League", "country": "Africa", "type": "cup", "tier": 3},
+    # tier 2 (was 3) since 2026-12: CAF_CL is in PANNA_LEAGUE_GROUPS (daily freshness).
+    "CAF_CL": {"name": "CAF Champions League", "country": "Africa", "type": "cup", "tier": 2},
     "CAF_Confederation_Cup": {"name": "CAF Confederation Cup", "country": "Africa", "type": "cup", "tier": 4},
 
     # Other club cups
