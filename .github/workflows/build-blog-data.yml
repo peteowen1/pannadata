@@ -56,6 +56,7 @@ jobs:
         with:
           packages: |
             any::arrow
+            any::data.table
             any::dplyr
             any::tidyr
             any::xgboost
@@ -661,17 +662,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Download on-demand to reduce peak memory (247MB file). The per-match
-          # xmetrics (~320MB) give each shard xg/npxg/xa (pannadata#134). The R
-          # script checks the file and its keys before writing any shard, so a bad
-          # file means no new shards and the last published ones stay on R2.
-          # The source files are removed whether R succeeds or not (disk for chains).
+          # xmetrics (~355MB) give each shard xg/npxg/xa (pannadata#134) and also
+          # feed the finishing/GK ratings step immediately below. Remove
+          # opta_player_stats.parquet now; the finishing/GK step removes
+          # opta_xmetrics_bymatch.parquet right after so disk stays free for chains.
           if gh release download opta-latest -p "opta_player_stats.parquet" -D source/ --clobber \
              && gh release download opta-latest -p "opta_xmetrics_bymatch.parquet" -D source/ --clobber; then
             rc=0; Rscript scripts/rebuild_match_stats.R || rc=$?
-            rm -f source/opta_player_stats.parquet source/opta_xmetrics_bymatch.parquet
+            rm -f source/opta_player_stats.parquet
             [ "$rc" -eq 0 ] || exit "$rc"
           else
             echo "::warning::Skipping match-stats — source file not available"
+          fi
+
+      - name: Build finishing and GK ratings parquets
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Reuses source/opta_xmetrics_bymatch.parquet (from match-stats above)
+          # and source/opta_fixtures.parquet (from weak-foot table above), fetching
+          # either if absent, and always cleans up opta_xmetrics_bymatch.parquet
+          # before the chains step. Outputs all 6 parquets to blog/ so the R2
+          # upload loop ships them to inthegame-data/football/.
+          trap 'rm -f source/opta_xmetrics_bymatch.parquet' EXIT
+          if [ ! -f source/opta_xmetrics_bymatch.parquet ]; then
+            gh release download opta-latest -p "opta_xmetrics_bymatch.parquet" -D source/ --clobber || true
+          fi
+          if [ ! -f source/opta_fixtures.parquet ]; then
+            gh release download opta-latest -p "opta_fixtures.parquet" -D source/ --clobber || true
+          fi
+          if [ -f source/opta_xmetrics_bymatch.parquet ] && [ -f source/opta_fixtures.parquet ]; then
+            Rscript scripts/build_finishing_gk_ratings.R \
+              source/opta_xmetrics_bymatch.parquet \
+              source/opta_fixtures.parquet \
+              blog \
+              blog/ratings.parquet
+          else
+            echo "::warning::Skipping finishing/GK ratings — opta_xmetrics_bymatch.parquet or opta_fixtures.parquet unavailable"
           fi
 
       - name: Build league xG from match-shots
@@ -1093,7 +1121,9 @@ jobs:
           # surfaced for visibility but does not fail the run.
           for f in blog/player-positions.parquet blog/player-skills.parquet blog/player-skills-pct.parquet \
                    blog/predictions.parquet blog/predictions-locked.parquet blog/shootout-wpa.parquet \
-                   blog/keeper-style.parquet; do
+                   blog/keeper-style.parquet \
+                   blog/finishing-ratings.parquet blog/finishing-ratings-weekly.parquet blog/finishing-ratings-seasons.parquet \
+                   blog/gk-ratings.parquet blog/gk-ratings-weekly.parquet blog/gk-ratings-seasons.parquet; do
             [ -f "$f" ] || echo "::warning::Optional artifact missing: $f"
           done
           ls blog/game-logs*.parquet 1>/dev/null 2>&1 || echo "::warning::Optional artifact missing: blog/game-logs*.parquet"
