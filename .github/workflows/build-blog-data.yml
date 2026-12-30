@@ -663,16 +663,56 @@ jobs:
         run: |
           # Download on-demand to reduce peak memory (247MB file). The per-match
           # xmetrics (~355MB) give each shard xg/npxg/xa (pannadata#134) and also
-          # feed the finishing/GK ratings step immediately below. Remove
-          # opta_player_stats.parquet now; the finishing/GK step removes
-          # opta_xmetrics_bymatch.parquet right after so disk stays free for chains.
+          # feed the complete GK + finishing/GK ratings steps immediately below.
+          # The complete GK step removes opta_player_stats.parquet right after,
+          # and the finishing/GK step removes opta_xmetrics_bymatch.parquet so
+          # disk stays free for chains.
           if gh release download opta-latest -p "opta_player_stats.parquet" -D source/ --clobber \
              && gh release download opta-latest -p "opta_xmetrics_bymatch.parquet" -D source/ --clobber; then
             rc=0; Rscript scripts/rebuild_match_stats.R || rc=$?
-            rm -f source/opta_player_stats.parquet
             [ "$rc" -eq 0 ] || exit "$rc"
           else
             echo "::warning::Skipping match-stats — source file not available"
+          fi
+
+      - name: Set up Python for complete GK ratings
+        continue-on-error: true
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Build complete 4-pillar GK ratings parquet
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Strictly causal 4-pillar Complete GK ratings (Shot-Stopping,
+          # Cross-Claiming, Sweeping, 3-Tier GK-xPass Distribution). Reuses
+          # source/opta_player_stats.parquet + source/opta_xmetrics_bymatch.parquet
+          # from match-stats above and source/opta_fixtures.parquet from weak-foot,
+          # always removing opta_player_stats.parquet on EXIT to keep disk free.
+          # Output blog/gk-complete-ratings.parquet ships to inthegame-data/football/
+          # via the R2 upload loop below.
+          trap 'rm -f source/opta_player_stats.parquet' EXIT
+          if [ ! -f source/opta_player_stats.parquet ]; then
+            gh release download opta-latest -p "opta_player_stats.parquet" -D source/ --clobber || true
+          fi
+          if [ ! -f source/opta_xmetrics_bymatch.parquet ]; then
+            gh release download opta-latest -p "opta_xmetrics_bymatch.parquet" -D source/ --clobber || true
+          fi
+          if [ ! -f source/opta_fixtures.parquet ]; then
+            gh release download opta-latest -p "opta_fixtures.parquet" -D source/ --clobber || true
+          fi
+          if [ -f source/opta_player_stats.parquet ] && [ -f source/opta_xmetrics_bymatch.parquet ] && [ -f source/opta_fixtures.parquet ]; then
+            python -m pip install --quiet duckdb numpy pandas pyarrow
+            python scripts/build_gk_complete_ratings.py \
+              --opta-dir source \
+              --xmetrics source/opta_xmetrics_bymatch.parquet \
+              --out blog/gk-complete-ratings.parquet \
+              --quiet
+            echo "Built blog/gk-complete-ratings.parquet ($(stat -c %s blog/gk-complete-ratings.parquet) bytes)"
+          else
+            echo "::warning::Skipping complete GK ratings — required Opta inputs unavailable"
           fi
 
       - name: Build finishing and GK ratings parquets
@@ -1123,7 +1163,8 @@ jobs:
                    blog/predictions.parquet blog/predictions-locked.parquet blog/shootout-wpa.parquet \
                    blog/keeper-style.parquet \
                    blog/finishing-ratings.parquet blog/finishing-ratings-weekly.parquet blog/finishing-ratings-seasons.parquet \
-                   blog/gk-ratings.parquet blog/gk-ratings-weekly.parquet blog/gk-ratings-seasons.parquet; do
+                   blog/gk-ratings.parquet blog/gk-ratings-weekly.parquet blog/gk-ratings-seasons.parquet \
+                   blog/gk-complete-ratings.parquet; do
             [ -f "$f" ] || echo "::warning::Optional artifact missing: $f"
           done
           ls blog/game-logs*.parquet 1>/dev/null 2>&1 || echo "::warning::Optional artifact missing: blog/game-logs*.parquet"
